@@ -15,8 +15,14 @@ services:
         sync: false
       - key: API_KEY
         generateValue: true
-      - key: CF_TEXT_MODEL
-        value: '@cf/zai-org/glm-4.7-flash'
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: 'gemini-3.8-flash'
+      - key: GEMINI_TIMEOUT
+        value: '60'
+      - key: GEMINI_RETRIES
+        value: '3'
       - key: CF_IMAGE_MODEL
         value: '@cf/black-forest-labs/flux-1-schnell'
       - key: CF_IMAGE_STEPS

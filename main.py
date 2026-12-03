@@ -28,9 +28,13 @@ load_dotenv()
 # ---------------------------------------------------------------------------
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
 CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 API_KEY = os.getenv("API_KEY", "").strip()
 
-CF_TEXT_MODEL = os.getenv("CF_TEXT_MODEL", "@cf/zai-org/glm-4.7-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_API_BASE = os.getenv("GEMINI_API_BASE", "https://generativelanguage.googleapis.com/v1beta")
+GEMINI_TIMEOUT = int(os.getenv("GEMINI_TIMEOUT", "60"))
+GEMINI_RETRIES = int(os.getenv("GEMINI_RETRIES", "3"))
 CF_IMAGE_MODEL = os.getenv("CF_IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell")
 CF_IMAGE_STEPS = int(os.getenv("CF_IMAGE_STEPS", "4"))
 CF_API_BASE = "https://api.cloudflare.com/client/v4/accounts"
@@ -160,19 +164,96 @@ def extract_json_object(raw_output: str) -> dict[str, Any]:
     raise ValueError(f"The AI did not return a valid JSON object. Raw output: {raw_output[:1500]}")
 
 
-def generate_text_cloudflare(prompt: str) -> str:
-    result = cloudflare_request(
-        CF_TEXT_MODEL,
-        {"prompt": prompt, "max_tokens": 1400, "temperature": 0.1, "top_p": 0.9},
-    )
-    response = result.get("response")
-    if not response and isinstance(result.get("choices"), list) and result["choices"]:
-        choice = result["choices"][0]
-        if isinstance(choice, dict):
-            response = (choice.get("message") or {}).get("content") or choice.get("text")
-    if not isinstance(response, str) or not response.strip():
-        raise RuntimeError(f"The text model returned no usable response: {str(result)[:800]}")
-    return response.strip()
+def gemini_request(payload: dict[str, Any]) -> dict[str, Any]:
+    if not GEMINI_API_KEY:
+        raise RuntimeError("Missing GEMINI_API_KEY environment variable.")
+
+    url = f"{GEMINI_API_BASE.rstrip('/')}/models/{GEMINI_MODEL}:generateContent"
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    last_error: Exception | None = None
+
+    for attempt in range(GEMINI_RETRIES + 1):
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "x-goog-api-key": GEMINI_API_KEY,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "job-flyer-generator/1.0",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=GEMINI_TIMEOUT) as response:
+                raw = response.read()
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError("Gemini returned invalid JSON.") from exc
+            if not isinstance(data, dict):
+                raise RuntimeError(f"Unexpected Gemini response: {str(data)[:500]}")
+            return data
+
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:1000]
+            last_error = RuntimeError(f"Gemini HTTP {exc.code}: {detail}")
+            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt >= GEMINI_RETRIES:
+                raise last_error from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            last_error = RuntimeError(f"Gemini network/timeout error: {exc}")
+            if attempt >= GEMINI_RETRIES:
+                raise last_error from exc
+
+        delay = min(20, 2 ** attempt) + random.uniform(0, 0.5)
+        time.sleep(delay)
+
+    raise last_error or RuntimeError("Gemini request failed.")
+
+
+def gemini_text_from_response(data: dict[str, Any]) -> str:
+    feedback = data.get("promptFeedback") or {}
+    block_reason = feedback.get("blockReason")
+    if block_reason:
+        raise RuntimeError(f"Gemini blocked the prompt: {block_reason}")
+
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(f"Gemini returned no candidates: {str(data)[:800]}")
+
+    candidate = candidates[0] or {}
+    parts = (candidate.get("content") or {}).get("parts") or []
+    text = "".join(
+        str(part.get("text"))
+        for part in parts
+        if isinstance(part, dict) and part.get("text") and not part.get("thought")
+    ).strip()
+    if not text:
+        finish_reason = candidate.get("finishReason")
+        raise RuntimeError(f"Gemini returned no usable text (finishReason={finish_reason}).")
+    return text
+
+
+def generate_job_json(prompt: str) -> dict[str, Any]:
+    generation_config: dict[str, Any] = {
+        "temperature": 0.1,
+        "maxOutputTokens": 2048,
+        "responseMimeType": "application/json",
+        "responseFormat": {"text": {"mimeType": "APPLICATION_JSON", "schema": JOB_SCHEMA}},
+    }
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": generation_config,
+    }
+    try:
+        data = gemini_request(payload)
+    except RuntimeError as exc:
+        # Some models reject the schema field; keep plain JSON mode as a fallback.
+        if "HTTP 400" not in str(exc):
+            raise
+        generation_config.pop("responseFormat", None)
+        data = gemini_request(payload)
+    return extract_json_object(gemini_text_from_response(data))
 
 
 def clean_text(value: Any) -> str:
@@ -224,32 +305,120 @@ def build_photo_prompt(base: str, person: str, palette_name: str) -> str:
     )
 
 
+JOB_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "company": {
+            "type": "string",
+            "description": "Hiring company name exactly as written. Empty string if absent.",
+        },
+        "title": {
+            "type": "string",
+            "description": "Job title only, without reference codes, contract type or location.",
+        },
+        "location": {
+            "type": "string",
+            "description": "Workplace city or area. Empty string if absent.",
+        },
+        "level": {
+            "type": "array",
+            "maxItems": 2,
+            "items": {"type": "string"},
+            "description": "ONLY the diploma/education explicitly written in the text; [] if none.",
+        },
+        "profile": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {"type": "string"},
+            "description": "Required profile/skills explicitly written in the text; [] if none.",
+        },
+        "experience": {
+            "type": "array",
+            "maxItems": 2,
+            "items": {"type": "string"},
+            "description": "ONLY explicit experience requirements; [] if none.",
+        },
+        "missions": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {"type": "string"},
+            "description": "Short action phrases summarising the main tasks; [] if none.",
+        },
+        "contract": {
+            "type": "string",
+            "description": "Contract type such as CDI, CDD or Stage. Empty string if absent.",
+        },
+        "deadline": {
+            "type": "string",
+            "description": "Application deadline as written. Empty string if absent.",
+        },
+        "contact": {
+            "type": "string",
+            "description": "Contact details or application instructions as written. Empty string if absent.",
+        },
+        "theme": {
+            "type": "string",
+            "enum": sorted(PALETTES),
+            "description": (
+                "blue=commerce/finance/banque/assurance, green=ONG/social/environnement/agriculture, "
+                "teal=sante/medical, purple=tech/IT/creatif, orange=restauration/hotellerie/evenementiel, "
+                "red=industrie/BTP/securite"
+            ),
+        },
+        "image_prompt": {
+            "type": "string",
+            "description": (
+                "English: photorealistic editorial photo of a person professionally working in this exact role, "
+                "bright natural daylight, shallow depth of field, 50mm lens, crisp focus, portrait orientation. "
+                "Position the person on the right side of the photo, leaving clean negative space on the left. "
+                "Show one simple, natural and static working pose. Frame the person from the waist up. "
+                "Both hands must be completely outside the frame or naturally hidden. Do not show hands, fingers, "
+                "palms, or detailed hand gestures. The person must have exactly two arms, with no duplicated or extra "
+                "limbs. Avoid complex interactions or object manipulation. Do not mention gender, clothing color, "
+                "or country."
+            ),
+        },
+    },
+    "required": [
+        "company",
+        "title",
+        "location",
+        "level",
+        "profile",
+        "experience",
+        "missions",
+        "contract",
+        "deadline",
+        "contact",
+        "theme",
+        "image_prompt",
+    ],
+    "propertyOrdering": [
+        "company",
+        "title",
+        "location",
+        "level",
+        "profile",
+        "experience",
+        "missions",
+        "contract",
+        "deadline",
+        "contact",
+        "theme",
+        "image_prompt",
+    ],
+}
+
+
 def parse_job_and_build_prompt(raw_job_text: str) -> dict[str, Any]:
     compact_job = " | ".join(line.strip() for line in raw_job_text.strip().splitlines() if line.strip())
     prompt = (
-        "Extract this job offer into ONE valid JSON object with exactly these keys: "
-        '"company" (string), "title" (string, job title only, without reference codes), '
-        '"location" (string), '
-        '"level" (array of MAX 2 short sentences: ONLY the diploma/education explicitly written in the text, otherwise []), '
-        '"profile" (array of MAX 3 short sentences from the required profile/skills, else []), '
-        '"experience" (array of MAX 2 short sentences: ONLY explicit experience requirements, else []), '
-        '"missions" (array of MAX 3 short action phrases summarising the main tasks, else []), '
-        '"contract" (string, e.g. CDI/CDD/Stage), "deadline" (string, empty if none), "contact" (string, empty if none), '
-        '"theme" (one of: blue, green, orange, purple, teal, red. '
-        "blue=commerce/finance/banque/assurance, green=ONG/social/environnement/agriculture, "
-        "teal=sante/medical, purple=tech/IT/creatif, orange=restauration/hotellerie/evenementiel, "
-        "red=industrie/BTP/securite), "
-        '"image_prompt" (English: photorealistic editorial photo of a person professionally working in this exact role, '
-        "bright natural daylight, shallow depth of field, 50mm lens, crisp focus, portrait orientation. "
-        "Position the person on the right side of the photo, leaving clean negative space on the left. "
-        "Show one simple, natural and static working pose. Frame the person from the waist up. "
-        "Both hands must be completely outside the frame or naturally hidden. Do not show hands, fingers, palms, "
-        "or detailed hand gestures. The person must have exactly two arms, with no duplicated or extra limbs. "
-        "Avoid complex interactions or object manipulation. Do not mention gender, clothing color, or country.) "
-        "Use ONLY information present in the text. Never invent diplomas, years of experience or skills; use [] when absent. "
-        f"Return ONLY raw JSON. Job text: {compact_job}"
+        "Extract this job offer into ONE valid JSON object that follows the response schema. "
+        "Use ONLY information present in the text. Never invent diplomas, years of experience, skills, "
+        'deadlines or contacts; use "" or [] when a value is absent. Keep every value short. '
+        f"Job text: {compact_job}"
     )
-    data = extract_json_object(generate_text_cloudflare(prompt))
+    data = generate_job_json(prompt)
 
     data["level"] = clean_list(data.get("level"), 2)
     data["profile"] = clean_list(data.get("profile"), 3)
@@ -329,7 +498,7 @@ def generate_job_flyer(request: GenerateRequest):
                 "job": job_data,
             },
             "meta": {
-                "model_text": CF_TEXT_MODEL,
+                "model_text": GEMINI_MODEL,
                 "model_image": CF_IMAGE_MODEL,
                 "duration_seconds": round(time.time() - started, 2),
             },

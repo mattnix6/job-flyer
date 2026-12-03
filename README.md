@@ -3,7 +3,7 @@
 A single FastAPI service that runs the complete recruitment-flyer pipeline:
 
 1. Accepts raw job-offer text.
-2. Extracts structured job data with Cloudflare Workers AI `@cf/zai-org/glm-4.7-flash`.
+2. Extracts structured job data with Gemini (`gemini-3.8-flash` by default) using a JSON response schema.
 3. Chooses the theme palette and person, then builds the photo prompt.
 4. Generates the photo with `@cf/black-forest-labs/flux-1-schnell`.
 5. Composes the 1200×1200 PNG with Pillow, preserving the original flyer layout logic.
@@ -18,7 +18,7 @@ No n8n instance and no separate Pillow service are required. n8n can call this A
 1. Push this folder to a GitHub/GitLab repository.
 2. In Render, choose **New → Blueprint** and connect the repository.
 3. Render detects `render.yaml` and creates the web service.
-4. Enter `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` when prompted.
+4. Enter `GEMINI_API_KEY`, `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` when prompted.
 5. `API_KEY` is generated automatically by the Blueprint. Copy it from the service's Environment page after creation.
 6. Deploy.
 
@@ -33,16 +33,19 @@ Add these environment variables in Render:
 
 | Key | Value |
 |---|---|
+| `GEMINI_API_KEY` | Gemini API key from Google AI Studio |
+| `GEMINI_MODEL` | `gemini-3.8-flash` |
+| `GEMINI_TIMEOUT` | `60` |
+| `GEMINI_RETRIES` | `3` |
 | `CLOUDFLARE_ACCOUNT_ID` | Your Cloudflare account ID |
 | `CLOUDFLARE_API_TOKEN` | Cloudflare API token with Workers AI permissions |
 | `API_KEY` | A long random secret used by API clients |
-| `CF_TEXT_MODEL` | `@cf/zai-org/glm-4.7-flash` |
 | `CF_IMAGE_MODEL` | `@cf/black-forest-labs/flux-1-schnell` |
 | `CF_IMAGE_STEPS` | `4` |
 | `CF_TIMEOUT` | `180` |
 | `CF_RETRIES` | `3` |
 
-Never commit `.env` or hardcode Cloudflare credentials in source code.
+Never commit `.env` or hardcode Gemini/Cloudflare credentials in source code.
 
 ## API
 
@@ -87,7 +90,7 @@ Successful response (shortened):
     }
   },
   "meta": {
-    "model_text": "@cf/zai-org/glm-4.7-flash",
+    "model_text": "gemini-3.8-flash",
     "model_image": "@cf/black-forest-labs/flux-1-schnell",
     "duration_seconds": 35.2
   }

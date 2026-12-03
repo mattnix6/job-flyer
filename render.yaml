@@ -19,10 +19,12 @@ services:
         sync: false
       - key: GEMINI_MODEL
         value: 'gemini-3.8-flash'
+      - key: GEMINI_FALLBACK_MODELS
+        value: 'gemini-3.5-flash-lite'
       - key: GEMINI_TIMEOUT
         value: '60'
       - key: GEMINI_RETRIES
-        value: '3'
+        value: '4'
       - key: CF_IMAGE_MODEL
         value: '@cf/black-forest-labs/flux-1-schnell'
       - key: CF_IMAGE_STEPS

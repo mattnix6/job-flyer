@@ -35,8 +35,9 @@ Add these environment variables in Render:
 |---|---|
 | `GEMINI_API_KEY` | Gemini API key from Google AI Studio |
 | `GEMINI_MODEL` | `gemini-3.8-flash` |
+| `GEMINI_FALLBACK_MODELS` | `gemini-3.5-flash-lite` (comma-separated; tried when `GEMINI_MODEL` is overloaded) |
 | `GEMINI_TIMEOUT` | `60` |
-| `GEMINI_RETRIES` | `3` |
+| `GEMINI_RETRIES` | `4` |
 | `CLOUDFLARE_ACCOUNT_ID` | Your Cloudflare account ID |
 | `CLOUDFLARE_API_TOKEN` | Cloudflare API token with Workers AI permissions |
 | `API_KEY` | A long random secret used by API clients |
@@ -133,6 +134,7 @@ curl -X POST "https://YOUR-SERVICE.onrender.com/generate-job-flyer" \
 - The Cloudflare token is only used server-side and is never returned to callers.
 - The generated image is returned as Base64 in JSON. Base64 increases payload size by roughly one third; clients should avoid logging the response body.
 - Generation can take longer than an ordinary API request because it includes two AI inference calls. Use a paid Render instance for reliable production workloads and test the end-to-end request duration with your Cloudflare account. Render free web services spin down after inactivity, so the first request may be delayed while the service wakes.
+- Gemini `429`/`503` ("high demand") responses are retried with exponential backoff, then the models in `GEMINI_FALLBACK_MODELS` are tried in order. If every model is still overloaded the API answers `503` with a `Retry-After` header instead of a generic `502`.
 - If your Render plan/proxy imposes a request duration limit shorter than the generation time, use an asynchronous job pattern (`POST` returns a job ID, then poll a status endpoint) rather than keeping the HTTP request open.
 - The service is synchronous by design; avoid setting multiple Uvicorn workers on a small instance until memory and concurrency are measured.
 - Optional fonts: place `Poppins-ExtraBold.ttf`, `Poppins-Regular.ttf`, `Montserrat-ExtraBold.ttf`, or `Montserrat-Regular.ttf` in a `fonts/` folder. Otherwise the renderer falls back to DejaVu Sans.

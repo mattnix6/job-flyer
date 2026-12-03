@@ -31,10 +31,18 @@ CLOUDFLARE_API_TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 API_KEY = os.getenv("API_KEY", "").strip()
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+GEMINI_FALLBACK_MODELS = [
+    name.strip()
+    for name in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.5-flash-lite").split(",")
+    if name.strip()
+]
 GEMINI_API_BASE = os.getenv("GEMINI_API_BASE", "https://generativelanguage.googleapis.com/v1beta")
 GEMINI_TIMEOUT = int(os.getenv("GEMINI_TIMEOUT", "60"))
-GEMINI_RETRIES = int(os.getenv("GEMINI_RETRIES", "3"))
+GEMINI_RETRIES = int(os.getenv("GEMINI_RETRIES", "4"))
+GEMINI_MAX_BACKOFF = 30
+GEMINI_RETRY_STATUSES = (408, 429, 500, 502, 503, 504)
+GEMINI_OVERLOAD_STATUSES = (429, 503)
 CF_IMAGE_MODEL = os.getenv("CF_IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell")
 CF_IMAGE_STEPS = int(os.getenv("CF_IMAGE_STEPS", "4"))
 CF_API_BASE = "https://api.cloudflare.com/client/v4/accounts"
@@ -164,13 +172,46 @@ def extract_json_object(raw_output: str) -> dict[str, Any]:
     raise ValueError(f"The AI did not return a valid JSON object. Raw output: {raw_output[:1500]}")
 
 
+class GeminiError(RuntimeError):
+    """Gemini call failure, keeping the upstream HTTP status when there is one."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def gemini_backoff(attempt: int, headers: Any = None) -> float:
+    delay = min(GEMINI_MAX_BACKOFF, 2 ** attempt) + random.uniform(0, 0.5)
+    retry_after = headers.get("Retry-After") if headers else None
+    try:
+        delay = max(delay, min(GEMINI_MAX_BACKOFF, float(retry_after)))
+    except (TypeError, ValueError):
+        pass
+    return delay
+
+
 def gemini_request(payload: dict[str, Any]) -> dict[str, Any]:
     if not GEMINI_API_KEY:
-        raise RuntimeError("Missing GEMINI_API_KEY environment variable.")
+        raise GeminiError("Missing GEMINI_API_KEY environment variable.")
 
-    url = f"{GEMINI_API_BASE.rstrip('/')}/models/{GEMINI_MODEL}:generateContent"
+    models = list(dict.fromkeys([GEMINI_MODEL, *GEMINI_FALLBACK_MODELS]))
+    last_error: GeminiError | None = None
+    for model in models:
+        try:
+            return gemini_generate(model, payload)
+        except GeminiError as exc:
+            last_error = exc
+            # A model that is out of capacity should not fail the whole request
+            # while another configured model can still answer.
+            if exc.status_code not in GEMINI_OVERLOAD_STATUSES:
+                raise
+    raise last_error or GeminiError("Gemini request failed.")
+
+
+def gemini_generate(model: str, payload: dict[str, Any]) -> dict[str, Any]:
+    url = f"{GEMINI_API_BASE.rstrip('/')}/models/{model}:generateContent"
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    last_error: Exception | None = None
+    last_error: GeminiError | None = None
 
     for attempt in range(GEMINI_RETRIES + 1):
         req = urllib.request.Request(
@@ -190,25 +231,28 @@ def gemini_request(payload: dict[str, Any]) -> dict[str, Any]:
             try:
                 data = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise RuntimeError("Gemini returned invalid JSON.") from exc
+                raise GeminiError("Gemini returned invalid JSON.") from exc
             if not isinstance(data, dict):
-                raise RuntimeError(f"Unexpected Gemini response: {str(data)[:500]}")
+                raise GeminiError(f"Unexpected Gemini response: {str(data)[:500]}")
             return data
 
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:1000]
-            last_error = RuntimeError(f"Gemini HTTP {exc.code}: {detail}")
-            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt >= GEMINI_RETRIES:
+            last_error = GeminiError(
+                f"Gemini HTTP {exc.code} ({model}): {detail}", exc.code
+            )
+            if exc.code not in GEMINI_RETRY_STATUSES or attempt >= GEMINI_RETRIES:
                 raise last_error from exc
+            delay = gemini_backoff(attempt, exc.headers)
         except (urllib.error.URLError, TimeoutError) as exc:
-            last_error = RuntimeError(f"Gemini network/timeout error: {exc}")
+            last_error = GeminiError(f"Gemini network/timeout error ({model}): {exc}")
             if attempt >= GEMINI_RETRIES:
                 raise last_error from exc
+            delay = gemini_backoff(attempt)
 
-        delay = min(20, 2 ** attempt) + random.uniform(0, 0.5)
         time.sleep(delay)
 
-    raise last_error or RuntimeError("Gemini request failed.")
+    raise last_error or GeminiError("Gemini request failed.")
 
 
 def gemini_text_from_response(data: dict[str, Any]) -> str:
@@ -247,9 +291,9 @@ def generate_job_json(prompt: str) -> dict[str, Any]:
     }
     try:
         data = gemini_request(payload)
-    except RuntimeError as exc:
+    except GeminiError as exc:
         # Some models reject the schema field; keep plain JSON mode as a fallback.
-        if "HTTP 400" not in str(exc):
+        if exc.status_code != 400:
             raise
         generation_config.pop("responseFormat", None)
         data = gemini_request(payload)
@@ -505,6 +549,14 @@ def generate_job_flyer(request: GenerateRequest):
         }
     except HTTPException:
         raise
+    except GeminiError as exc:
+        if exc.status_code in GEMINI_OVERLOAD_STATUSES:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Gemini is temporarily overloaded, please retry shortly. {exc}",
+                headers={"Retry-After": "20"},
+            ) from exc
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except Exception as exc:
         # Keep API responses useful without exposing credentials.
         raise HTTPException(status_code=502, detail=str(exc)) from exc

@@ -52,8 +52,8 @@ MAX_JOB_TEXT_CHARS = int(os.getenv("MAX_JOB_TEXT_CHARS", "20000"))
 
 PERSON_HINT = os.getenv("PERSON_HINT", "").strip() or None
 PERSON_OPTIONS = [
-    "smiling Malagasy woman not more than 30s",
-    "smiling Malagasy man not more than 30s",
+    "smiling woman not more than 30s",
+    "smiling man not more than 30s",
 ]
 
 SCENES = {
@@ -63,6 +63,31 @@ SCENES = {
     "purple": "in a modern co-working space with a laptop in the background",
     "orange": "in a stylish hotel lobby",
     "red": "in a tidy site office",
+    "yellow": "in a bright minimalist conference room with glass walls",
+    "pink": "in a cozy modern office with soft natural lighting",
+    "brown": "in a professional university office with bookshelves in the background",
+    "black": "in an elegant corporate office with a dark modern interior",
+    "white": "in a clean minimalist studio with a neutral background",
+    "gray": "in a contemporary business lounge with comfortable seating",
+    "navy": "in a high-end executive office with a city view",
+    "cyan": "in a bright reception area with modern furniture",
+    "lime": "in a welcoming nonprofit organization office",
+    "gold": "in a luxury conference room with warm lighting",
+    "silver": "in a modern technology office with glass partitions",
+    "maroon": "in a professional legal office with wooden bookshelves",
+    "coral": "in a creative design studio with colorful details",
+    "indigo": "in a modern training room with a presentation screen",
+    "olive": "in a peaceful garden office with greenery visible through the window",
+    "mint": "in a fresh and bright wellness center reception",
+    "violet": "in a sophisticated business meeting room",
+    "beige": "in a warm, elegant office with neutral decor",
+    "sky": "on a modern rooftop terrace overlooking the city",
+    "rose": "in a stylish boutique office with soft natural light",
+    "copper": "in an industrial-style office with exposed brick walls",
+    "aqua": "in a bright modern workspace with plants and natural light",
+    "charcoal": "in a premium corporate boardroom",
+    "lavender": "in a calm consultation room with minimalist furniture",
+    "emerald": "in a modern financial advisory office",
 }
 
 SMALL_WORDS = {"de", "du", "des", "la", "le", "les", "et", "en", "à", "au", "aux", "pour", "sur"}
